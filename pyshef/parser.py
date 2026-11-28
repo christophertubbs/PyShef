@@ -1,60 +1,66 @@
-from __future__ import annotations
-
 from dataclasses import dataclass
 import re
-from typing import Iterable
+from typing import Iterable, List, Optional, Tuple
 
-import pandas as pd
+import pandas
 
 _CONTROL_PREFIX = "D"
 # Matches leading SHEF message format markers like ".A", ".B", ".BR", and ".E".
-_FORMAT_RE = re.compile(r"^\.(A|B|E)[A-Z0-9]*\b")
+_MESSAGE_FORMAT_PATTERN = re.compile(r"^\.(A|B|E)[A-Z0-9]*\b")
 # Matches parameter code tokens with optional trailing values ("PPH 1.25", "TAH 72").
-_CODE_VALUE_RE = re.compile(r"^([A-Z][A-Z0-9]{1,7})(?:\s+(.+))?$")
-_ER_HEADER_RE = re.compile(r"^\.ER\b", re.IGNORECASE)
-_E_CONTINUATION_RE = re.compile(r"^\.E(\d+)\b", re.IGNORECASE)
-_TIMEZONE_RE = re.compile(r"^[A-Z]{1,3}$")
+_PARAMETER_TOKEN_PATTERN = re.compile(r"^([A-Z][A-Z0-9]{1,7})(?:\s+(.+))?$")
+_EXTENDED_E_HEADER_PATTERN = re.compile(r"^\.ER\b", re.IGNORECASE)
+_EXTENDED_E_CONTINUATION_PATTERN = re.compile(r"^\.E(\d+)\b", re.IGNORECASE)
+_TIMEZONE_TOKEN_PATTERN = re.compile(r"^[A-Z]{1,3}$")
 
 
 @dataclass
 class _Measurement:
+    """Represent one parsed SHEF data value."""
+
     format: str
-    station: str | None
-    date_token: str | None
-    timezone: str | None
+    station: Optional[str]
+    date_token: Optional[str]
+    timezone: Optional[str]
     parameter: str
-    value: str | None
-    sequence: int | None = None
+    value: Optional[str]
+    sequence: Optional[int] = None
 
 
-def _split_slash_tokens(text: str) -> list[str]:
+def _split_slash_tokens(text: str) -> List[str]:
+    """Split slash-delimited SHEF content into non-empty trimmed tokens."""
+
     return [token.strip() for token in text.split("/") if token.strip()]
 
 
-def _extract_code_value(token: str) -> tuple[str | None, str | None]:
-    match = _CODE_VALUE_RE.match(token)
-    if not match:
+def _extract_parameter_and_value(token: str) -> Tuple[Optional[str], Optional[str]]:
+    """Extract a parameter code and optional value from one SHEF token."""
+
+    token_match = _PARAMETER_TOKEN_PATTERN.match(token)
+    if not token_match:
         return None, token
-    code = match.group(1)
-    raw_value = match.group(2)
-    value = raw_value.strip() if raw_value is not None else None
-    return code, value
+    parameter_code = token_match.group(1)
+    raw_value = token_match.group(2)
+    stripped_value = raw_value.strip() if raw_value is not None else None
+    return parameter_code, stripped_value
 
 
-def _extract_timezone(parts: list[str], index: int) -> tuple[str | None, int]:
-    if len(parts) > index and _TIMEZONE_RE.fullmatch(parts[index]):
-        return parts[index], index + 1
-    return None, index
+def _extract_timezone(parts: List[str], starting_index: int) -> Tuple[Optional[str], int]:
+    """Return timezone token and next index from a parsed SHEF header."""
+
+    if len(parts) > starting_index and _TIMEZONE_TOKEN_PATTERN.fullmatch(parts[starting_index]):
+        return parts[starting_index], starting_index + 1
+    return None, starting_index
 
 
-def _parse_dot_a_or_e(line: str, fmt: str) -> list[_Measurement]:
+def _parse_dot_a_or_e(line: str, message_format: str) -> List[_Measurement]:
     """Parse a single `.A` or `.E` line into measurements.
 
     `.A` messages produce one row per explicit parameter/value pair.
     `.E` messages also support trailing value-only tokens after a parameter
     token and emit a zero-based `sequence` index for each extracted value.
     """
-    prefix, _, payload = line.partition(" ")
+    _, _, payload = line.partition(" ")
     parts = payload.strip().split()
     station = parts[0] if parts else None
     date_token = parts[1] if len(parts) > 1 else None
@@ -63,50 +69,50 @@ def _parse_dot_a_or_e(line: str, fmt: str) -> list[_Measurement]:
     data = " ".join(parts[data_start:])
     tokens = _split_slash_tokens(data)
 
-    out: list[_Measurement] = []
-    current_parameter: str | None = None
-    sequence = 0
+    measurements: List[_Measurement] = []
+    current_parameter: Optional[str] = None
+    sequence_index = 0
     for token in tokens:
-        code, value = _extract_code_value(token)
-        if code and code.startswith(_CONTROL_PREFIX):
+        parameter_code, parsed_value = _extract_parameter_and_value(token)
+        if parameter_code and parameter_code.startswith(_CONTROL_PREFIX):
             continue
-        if code and value is None:
-            current_parameter = code
+        if parameter_code and parsed_value is None:
+            current_parameter = parameter_code
             continue
-        if code and value is not None:
-            current_parameter = code
-            out.append(
+        if parameter_code and parsed_value is not None:
+            current_parameter = parameter_code
+            measurements.append(
                 _Measurement(
-                    format=fmt,
+                    format=message_format,
                     station=station,
                     date_token=date_token,
                     timezone=timezone,
-                    parameter=code,
-                    value=value,
-                    sequence=sequence if fmt == "E" else None,
+                    parameter=parameter_code,
+                    value=parsed_value,
+                    sequence=sequence_index if message_format == "E" else None,
                 )
             )
-            if fmt == "E":
-                sequence += 1
+            if message_format == "E":
+                sequence_index += 1
             continue
         if current_parameter:
-            out.append(
+            measurements.append(
                 _Measurement(
-                    format=fmt,
+                    format=message_format,
                     station=station,
                     date_token=date_token,
                     timezone=timezone,
                     parameter=current_parameter,
-                    value=value,
-                    sequence=sequence if fmt == "E" else None,
+                    value=parsed_value,
+                    sequence=sequence_index if message_format == "E" else None,
                 )
             )
-            if fmt == "E":
-                sequence += 1
-    return out
+            if message_format == "E":
+                sequence_index += 1
+    return measurements
 
 
-def _parse_dot_er_block(lines: list[str], start: int) -> tuple[list[_Measurement], int]:
+def _parse_dot_er_block(lines: List[str], start_index: int) -> Tuple[List[_Measurement], int]:
     """Parse an `.ER` header with `.E<number>` continuation lines.
 
     Returns `(measurements, next_line_index)`, where `measurements` is a list
@@ -116,7 +122,7 @@ def _parse_dot_er_block(lines: list[str], start: int) -> tuple[list[_Measurement
     skipped. This treats malformed `.ER` headers as non-fatal and keeps
     parsing subsequent records.
     """
-    header = lines[start]
+    header = lines[start_index]
     _, _, payload = header.partition(" ")
     parts = payload.strip().split()
     station = parts[0] if parts else None
@@ -125,28 +131,30 @@ def _parse_dot_er_block(lines: list[str], start: int) -> tuple[list[_Measurement
     timezone, data_start = _extract_timezone(parts, data_start)
     header_tokens = _split_slash_tokens(" ".join(parts[data_start:])) if len(parts) > data_start else []
 
-    parameter: str | None = None
+    parameter: Optional[str] = None
     for token in header_tokens:
-        code, value = _extract_code_value(token)
-        if value is not None:
+        parameter_code, parameter_value = _extract_parameter_and_value(token)
+        if parameter_value is not None:
             continue
-        if code and not code.startswith(_CONTROL_PREFIX):
-            parameter = code
+        if parameter_code and not parameter_code.startswith(_CONTROL_PREFIX):
+            parameter = parameter_code
             break
 
-    out: list[_Measurement] = []
-    i = start + 1
-    sequence = 0
-    while i < len(lines):
-        line = lines[i]
-        continuation_match = _E_CONTINUATION_RE.match(line)
+    measurements: List[_Measurement] = []
+    line_index = start_index + 1
+    sequence_index = 0
+    # This loop advances by an index because continuation lines end when the
+    # first non-.E<number> line appears, so the caller needs the stopping index.
+    while line_index < len(lines):
+        line = lines[line_index]
+        continuation_match = _EXTENDED_E_CONTINUATION_PATTERN.match(line)
         if continuation_match is None:
             break
         payload = line[continuation_match.end():].strip()
         values = _split_slash_tokens(payload)
         if parameter:
             for value in values:
-                out.append(
+                measurements.append(
                     _Measurement(
                         format="E",
                         station=station,
@@ -154,22 +162,22 @@ def _parse_dot_er_block(lines: list[str], start: int) -> tuple[list[_Measurement
                         timezone=timezone,
                         parameter=parameter,
                         value=value,
-                        sequence=sequence,
+                        sequence=sequence_index,
                     )
                 )
-                sequence += 1
-        i += 1
-    return out, i
+                sequence_index += 1
+        line_index += 1
+    return measurements, line_index
 
 
-def _parse_dot_b(lines: list[str], start: int) -> tuple[list[_Measurement], int]:
+def _parse_dot_b(lines: List[str], start_index: int) -> Tuple[List[_Measurement], int]:
     """Parse a `.B` block from `start` until `.END`.
 
     Header parameter tokens are used for positional mapping in body lines.
     Body lines that include explicit `CODE value` tokens use those directly.
     Returns parsed measurements and the next unread line index.
     """
-    header = lines[start]
+    header = lines[start_index]
     _, _, payload = header.partition(" ")
     main, _, tail = payload.partition("/")
     parts = main.strip().split()
@@ -178,54 +186,56 @@ def _parse_dot_b(lines: list[str], start: int) -> tuple[list[_Measurement], int]
     header_tokens = _split_slash_tokens(tail)
     parameters = [token for token in header_tokens if not token.startswith(_CONTROL_PREFIX)]
 
-    out: list[_Measurement] = []
-    i = start + 1
-    while i < len(lines):
-        line = lines[i].strip()
+    measurements: List[_Measurement] = []
+    line_index = start_index + 1
+    # This loop advances by an index so the parser can stop exactly at `.END`
+    # and return the next unread line for the outer dispatcher.
+    while line_index < len(lines):
+        line = lines[line_index].strip()
         if not line or line.startswith(":"):
-            i += 1
+            line_index += 1
             continue
         if line.upper().startswith(".END"):
-            return out, i + 1
+            return measurements, line_index + 1
         station, _, values_part = line.partition(" ")
         values = _split_slash_tokens(values_part)
         if not values:
-            i += 1
+            line_index += 1
             continue
         explicit_rows = 0
         for token in values:
-            code, value = _extract_code_value(token)
-            if code and value is not None and not code.startswith(_CONTROL_PREFIX):
-                out.append(
+            parameter_code, parsed_value = _extract_parameter_and_value(token)
+            if parameter_code and parsed_value is not None and not parameter_code.startswith(_CONTROL_PREFIX):
+                measurements.append(
                     _Measurement(
                         format="B",
                         station=station,
                         date_token=date_token,
                         timezone=timezone,
-                        parameter=code,
-                        value=value,
+                        parameter=parameter_code,
+                        value=parsed_value,
                     )
                 )
                 explicit_rows += 1
         if explicit_rows == 0 and parameters:
-            for idx, value in enumerate(values):
-                if idx >= len(parameters):
+            for parameter_index, value in enumerate(values):
+                if parameter_index >= len(parameters):
                     break
-                out.append(
+                measurements.append(
                     _Measurement(
                         format="B",
                         station=station,
                         date_token=date_token,
                         timezone=timezone,
-                        parameter=parameters[idx],
+                        parameter=parameters[parameter_index],
                         value=value,
                     )
                 )
-        i += 1
-    return out, i
+        line_index += 1
+    return measurements, line_index
 
 
-def parse_shef_lines(lines: Iterable[str]) -> pd.DataFrame:
+def parse_shef_lines(lines: Iterable[str]) -> pandas.DataFrame:
     """Parse SHEF text lines into a pandas DataFrame.
 
     Supports `.A`, `.B` (until `.END`), and `.E` records.
@@ -233,51 +243,53 @@ def parse_shef_lines(lines: Iterable[str]) -> pd.DataFrame:
     `parameter`, `value`, and `sequence`.
     `value` is preserved as the raw token string from SHEF data.
     """
-    rows: list[_Measurement] = []
+    rows: List[_Measurement] = []
     normalized = [line.strip() for line in lines if line.strip()]
 
-    i = 0
-    while i < len(normalized):
-        line = normalized[i]
+    line_index = 0
+    # This loop uses an index because `.B` and `.ER` handlers consume a
+    # variable number of lines and must return the next unread position.
+    while line_index < len(normalized):
+        line = normalized[line_index]
         if line.startswith(":"):
-            i += 1
+            line_index += 1
             continue
-        format_match = _FORMAT_RE.match(line.upper())
+        format_match = _MESSAGE_FORMAT_PATTERN.match(line.upper())
         if not format_match:
-            i += 1
+            line_index += 1
             continue
-        fmt = format_match.group(1)
-        if fmt == "A":
+        message_format = format_match.group(1)
+        if message_format == "A":
             rows.extend(_parse_dot_a_or_e(line, "A"))
-            i += 1
-        elif fmt == "E":
-            if _ER_HEADER_RE.match(line):
-                e_rows, next_i = _parse_dot_er_block(normalized, i)
-                rows.extend(e_rows)
-                i = next_i
+            line_index += 1
+        elif message_format == "E":
+            if _EXTENDED_E_HEADER_PATTERN.match(line):
+                extended_rows, next_line_index = _parse_dot_er_block(normalized, line_index)
+                rows.extend(extended_rows)
+                line_index = next_line_index
             else:
                 rows.extend(_parse_dot_a_or_e(line, "E"))
-                i += 1
+                line_index += 1
         else:
-            b_rows, next_i = _parse_dot_b(normalized, i)
-            rows.extend(b_rows)
-            i = next_i
+            block_rows, next_line_index = _parse_dot_b(normalized, line_index)
+            rows.extend(block_rows)
+            line_index = next_line_index
 
-    frame = pd.DataFrame(
+    parsed_dataframe = pandas.DataFrame(
         {
-            "format": [r.format for r in rows],
-            "station": [r.station for r in rows],
-            "date_token": [r.date_token for r in rows],
-            "timezone": [r.timezone for r in rows],
-            "parameter": [r.parameter for r in rows],
-            "value": [r.value for r in rows],
-            "sequence": [r.sequence for r in rows],
+            "format": [measurement.format for measurement in rows],
+            "station": [measurement.station for measurement in rows],
+            "date_token": [measurement.date_token for measurement in rows],
+            "timezone": [measurement.timezone for measurement in rows],
+            "parameter": [measurement.parameter for measurement in rows],
+            "value": [measurement.value for measurement in rows],
+            "sequence": [measurement.sequence for measurement in rows],
         }
     )
-    return frame
+    return parsed_dataframe
 
 
-def parse_shef(text: str) -> pd.DataFrame:
+def parse_shef(text: str) -> pandas.DataFrame:
     """Parse a SHEF text blob into a pandas DataFrame.
 
     Example input includes `.A`, `.B`/`.END`, and `.E` records in one text
