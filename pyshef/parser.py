@@ -5,18 +5,56 @@ from typing import Iterable, List, Optional, Tuple
 import pandas
 
 _CONTROL_PREFIX = "D"
-# Matches leading SHEF message format markers like ".A", ".B", ".BR", and ".E".
+"""
+Control-token prefix used for non-measurement SHEF directives.
+
+:value: The prefix character that identifies control codes.
+"""
 _MESSAGE_FORMAT_PATTERN = re.compile(r"^\.(A|B|E)[A-Z0-9]*\b")
-# Matches parameter code tokens with optional trailing values ("PPH 1.25", "TAH 72").
+"""
+Pattern that matches SHEF message format markers.
+
+:value: Compiled expression matching `.A`, `.B`, `.E`, and suffixed variants.
+"""
 _PARAMETER_TOKEN_PATTERN = re.compile(r"^([A-Z][A-Z0-9]{1,7})(?:\s+(.+))?$")
+"""
+Pattern that extracts a SHEF parameter code and optional inline value.
+
+:value: Compiled expression capturing the parameter code and optional value.
+"""
 _EXTENDED_E_HEADER_PATTERN = re.compile(r"^\.ER\b", re.IGNORECASE)
+"""
+Pattern that identifies extended `.ER` message headers.
+
+:value: Compiled case-insensitive expression matching `.ER` line starts.
+"""
 _EXTENDED_E_CONTINUATION_PATTERN = re.compile(r"^\.E(\d+)\b", re.IGNORECASE)
+"""
+Pattern that identifies numbered `.E` continuation lines.
+
+:value: Compiled case-insensitive expression matching `.E1`, `.E2`, and similar tokens.
+"""
 _TIMEZONE_TOKEN_PATTERN = re.compile(r"^[A-Z]{1,3}$")
+"""
+Pattern that validates SHEF timezone tokens.
+
+:value: Compiled expression for one-to-three uppercase-letter timezone codes.
+"""
 
 
 @dataclass
 class _Measurement:
-    """Represent one parsed SHEF data value."""
+    """
+    Represent one parsed SHEF data value.
+
+    :param format: Message format code such as `A`, `B`, or `E`.
+    :param station: Station identifier, or ``None`` when the token is unavailable.
+    :param date_token: Date token from the record header, or ``None`` when absent.
+    :param timezone: Timezone token from the record header, or ``None`` when absent.
+    :param parameter: Parsed SHEF parameter code for the measurement.
+    :param value: Parsed value token, or ``None`` when a value is not present.
+    :param sequence: Zero-based position for sequential `.E` values, or ``None`` for non-sequential rows.
+    """
 
     format: str
     station: Optional[str]
@@ -28,13 +66,27 @@ class _Measurement:
 
 
 def _split_slash_tokens(text: str) -> List[str]:
-    """Split slash-delimited SHEF content into non-empty trimmed tokens."""
+    """
+    Split slash-delimited SHEF content into tokens.
+
+    :param text: SHEF content containing slash-delimited fields.
+    :returns: Tokens in input order, with surrounding whitespace stripped and
+        empty or whitespace-only fields omitted.
+    """
 
     return [token.strip() for token in text.split("/") if token.strip()]
 
 
 def _extract_parameter_and_value(token: str) -> Tuple[Optional[str], Optional[str]]:
-    """Extract a parameter code and optional value from one SHEF token."""
+    """
+    Extract a parameter code and optional value from one SHEF token.
+
+    :param token: One slash-delimited SHEF token to parse.
+    :returns: A tuple of ``(parameter_code, value)``. The parameter code is
+        ``None`` when the token does not match the expected code pattern. The
+        value is stripped when present, ``None`` for code-only tokens, or the
+        original token text when no parameter code pattern matches.
+    """
 
     token_match = _PARAMETER_TOKEN_PATTERN.match(token)
     if not token_match:
@@ -46,7 +98,15 @@ def _extract_parameter_and_value(token: str) -> Tuple[Optional[str], Optional[st
 
 
 def _extract_timezone(parts: List[str], starting_index: int) -> Tuple[Optional[str], int]:
-    """Return timezone token and next index from a parsed SHEF header."""
+    """
+    Extract a timezone token from parsed header parts.
+
+    :param parts: Header tokens split on whitespace.
+    :param starting_index: Index where timezone detection should begin.
+    :returns: A tuple of ``(timezone_token, next_index)`` where
+        ``timezone_token`` is ``None`` when no valid timezone token is found.
+        The ``next_index`` is advanced only when a timezone token is consumed.
+    """
 
     if len(parts) > starting_index and _TIMEZONE_TOKEN_PATTERN.fullmatch(parts[starting_index]):
         return parts[starting_index], starting_index + 1
@@ -54,11 +114,14 @@ def _extract_timezone(parts: List[str], starting_index: int) -> Tuple[Optional[s
 
 
 def _parse_dot_a_or_e(line: str, message_format: str) -> List[_Measurement]:
-    """Parse a single `.A` or `.E` line into measurements.
+    """
+    Parse a single `.A` or `.E` line into measurement rows.
 
-    `.A` messages produce one row per explicit parameter/value pair.
-    `.E` messages also support trailing value-only tokens after a parameter
-    token and emit a zero-based `sequence` index for each extracted value.
+    :param line: Full SHEF line beginning with `.A` or `.E`.
+    :param message_format: Format marker used for output rows, usually ``A`` or ``E``.
+    :returns: Parsed measurements in input order. `.A` rows have ``sequence``
+        set to ``None``. `.E` rows use zero-based sequence values and support
+        value-only tokens that inherit the current parameter.
     """
     _, _, payload = line.partition(" ")
     parts = payload.strip().split()
@@ -113,14 +176,16 @@ def _parse_dot_a_or_e(line: str, message_format: str) -> List[_Measurement]:
 
 
 def _parse_dot_er_block(lines: List[str], start_index: int) -> Tuple[List[_Measurement], int]:
-    """Parse an `.ER` header with `.E<number>` continuation lines.
+    """
+    Parse an `.ER` header with numbered `.E` continuation lines.
 
-    Returns `(measurements, next_line_index)`, where `measurements` is a list
-    of parsed `.E` rows and `next_line_index` is the first unconsumed line.
-    If no non-control parameter (a code that does not begin with
-    `_CONTROL_PREFIX`) is found in the `.ER` header, continuation values are
-    skipped. This treats malformed `.ER` headers as non-fatal and keeps
-    parsing subsequent records.
+    :param lines: Normalized non-empty SHEF lines being parsed.
+    :param start_index: Index of the `.ER` header line in ``lines``.
+    :returns: A tuple of ``(measurements, next_line_index)`` where
+        ``measurements`` contains sequential `.E` rows from continuation lines
+        and ``next_line_index`` is the first unconsumed line after the block.
+        If the `.ER` header has no non-control parameter token, continuation
+        values are skipped and an empty measurement list is returned.
     """
     header = lines[start_index]
     _, _, payload = header.partition(" ")
@@ -171,11 +236,16 @@ def _parse_dot_er_block(lines: List[str], start_index: int) -> Tuple[List[_Measu
 
 
 def _parse_dot_b(lines: List[str], start_index: int) -> Tuple[List[_Measurement], int]:
-    """Parse a `.B` block from `start` until `.END`.
+    """
+    Parse a `.B` block from its header through `.END`.
 
-    Header parameter tokens are used for positional mapping in body lines.
-    Body lines that include explicit `CODE value` tokens use those directly.
-    Returns parsed measurements and the next unread line index.
+    :param lines: Normalized non-empty SHEF lines being parsed.
+    :param start_index: Index of the `.B` header line in ``lines``.
+    :returns: A tuple of ``(measurements, next_line_index)`` where
+        ``measurements`` contains parsed body-row values and
+        ``next_line_index`` points to the first line after `.END` or end of
+        input. Header parameters are used positionally unless a body token
+        provides an explicit ``CODE value`` pair.
     """
     header = lines[start_index]
     _, _, payload = header.partition(" ")
@@ -236,12 +306,15 @@ def _parse_dot_b(lines: List[str], start_index: int) -> Tuple[List[_Measurement]
 
 
 def parse_shef_lines(lines: Iterable[str]) -> pandas.DataFrame:
-    """Parse SHEF text lines into a pandas DataFrame.
+    """
+    Parse SHEF lines into a pandas DataFrame.
 
-    Supports `.A`, `.B` (until `.END`), and `.E` records.
-    Returns columns: `format`, `station`, `date_token`, `timezone`,
-    `parameter`, `value`, and `sequence`.
-    `value` is preserved as the raw token string from SHEF data.
+    :param lines: Iterable of raw SHEF lines that may contain `.A`, `.B`,
+        `.E`, and non-record preamble content.
+    :returns: A dataframe with columns ``format``, ``station``,
+        ``date_token``, ``timezone``, ``parameter``, ``value``, and
+        ``sequence``. Rows preserve the parsing order, and non-record lines are
+        ignored.
     """
     rows: List[_Measurement] = []
     normalized = [line.strip() for line in lines if line.strip()]
@@ -290,9 +363,11 @@ def parse_shef_lines(lines: Iterable[str]) -> pandas.DataFrame:
 
 
 def parse_shef(text: str) -> pandas.DataFrame:
-    """Parse a SHEF text blob into a pandas DataFrame.
+    """
+    Parse a SHEF text blob into a pandas DataFrame.
 
-    Example input includes `.A`, `.B`/`.END`, and `.E` records in one text
-    string. Output schema matches `parse_shef_lines`.
+    :param text: Multi-line SHEF content containing one or more records.
+    :returns: Parsed dataframe in the same schema and ordering produced by
+        :func:`parse_shef_lines`.
     """
     return parse_shef_lines(text.splitlines())

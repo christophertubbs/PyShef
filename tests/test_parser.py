@@ -2,6 +2,11 @@ from pyshef import parse_shef
 
 
 def test_parse_dot_a_single_message():
+    """
+    Verify `.A` parsing emits one row per explicit parameter/value pair.
+
+    :raises AssertionError: If the parsed `.A` dataframe content is incorrect.
+    """
     text = ".A ABCD 240717 Z DH1200/PPH 1.25/TAH 72"
     frame = parse_shef(text)
     assert len(frame) == 2
@@ -12,6 +17,11 @@ def test_parse_dot_a_single_message():
 
 
 def test_parse_dot_b_block_values_map_to_header_parameters():
+    """
+    Verify `.B` parsing maps positional row values to header parameters.
+
+    :raises AssertionError: If `.B` block values are not mapped as expected.
+    """
     text = "\n".join(
         [
             ".B RIVER 240717 Z DH1200/PPH/TAH",
@@ -27,6 +37,11 @@ def test_parse_dot_b_block_values_map_to_header_parameters():
 
 
 def test_parse_dot_e_series_values_track_sequence():
+    """
+    Verify `.E` parsing preserves value order and assigns sequence indexes.
+
+    :raises AssertionError: If parsed `.E` values or sequence indexes differ.
+    """
     text = ".E ABCD 240717 Z DH1200/DIH1/PPH/0.1/0.2/0.3"
     frame = parse_shef(text)
     assert len(frame) == 3
@@ -36,6 +51,12 @@ def test_parse_dot_e_series_values_track_sequence():
 
 
 def test_parse_dot_er_with_e_numbered_continuations():
+    """
+    Verify `.ER` blocks parse numbered `.E` continuation lines in one call.
+
+    :raises AssertionError: If station grouping, parameter mapping, row count,
+        or sequence ordering are not preserved for continuation lines.
+    """
     text = "\n".join(
         [
             "000",
